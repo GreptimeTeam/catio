@@ -816,8 +816,7 @@ impl TaskControl {
                         if self.bypass.load(Ordering::Acquire) {
                             self.scheduler.release_if_owned(self);
                         } else {
-                            self.scheduler
-                                .finish_poll(self, None, self.class, false, exec_time);
+                            self.scheduler.finish_poll(self, false, exec_time);
                         }
                         return;
                     }
@@ -837,13 +836,7 @@ impl TaskControl {
                         if self.bypass.load(Ordering::Acquire) {
                             self.scheduler.release_if_owned(self);
                         } else {
-                            self.scheduler.finish_poll(
-                                self,
-                                Some(self),
-                                self.class,
-                                false,
-                                exec_time,
-                            );
+                            self.scheduler.finish_poll(self, false, exec_time);
                         }
                         self.executor_waker()
                             .expect(
@@ -864,8 +857,7 @@ impl TaskControl {
         if self.bypass.load(Ordering::Acquire) {
             self.scheduler.release_if_owned(self);
         } else {
-            self.scheduler
-                .finish_poll(self, None, self.class, true, exec_time);
+            self.scheduler.finish_poll(self, true, exec_time);
         }
     }
 
@@ -966,6 +958,12 @@ impl SchedulerInner {
                 batch.push(task.clone());
                 batch
             } else {
+                // A wake can publish QUEUED after finish_pending publishes IDLE
+                // but before finish_poll releases the previous admission. Leave
+                // that wake for finish_poll to consume under this same lock.
+                if task.admission_owned.load(Ordering::Acquire) {
+                    return;
+                }
                 state.enqueue(task);
                 state.dispatch()
             }
@@ -973,14 +971,8 @@ impl SchedulerInner {
         wake_all(wakers);
     }
 
-    fn finish_poll(
-        &self,
-        task: &TaskControl,
-        requeue: Option<&Arc<TaskControl>>,
-        class: TaskClass,
-        completed: bool,
-        exec_time: Option<Duration>,
-    ) {
+    fn finish_poll(&self, task: &Arc<TaskControl>, completed: bool, exec_time: Option<Duration>) {
+        let class = task.class;
         let wakers = {
             let mut state = lock(&self.state);
             assert!(
@@ -995,7 +987,7 @@ impl SchedulerInner {
                 .checked_sub(1)
                 .expect("managed poll finished without an active admission");
             if !self.enabled.load(Ordering::Acquire) {
-                if let Some(task) = requeue {
+                if !completed {
                     // A notification racing disable can leave a queued state;
                     // hand it directly back to Tokio.
                     let previous = task.state.swap(IDLE, Ordering::AcqRel);
@@ -1029,7 +1021,8 @@ impl SchedulerInner {
                         .expect("virtual pass overflow while accounting execution");
                     cs.stats.total_exec_time += t;
                 }
-                if let Some(task) = requeue {
+                // enqueue checks QUEUED and deduplicates concurrent wakes.
+                if !completed {
                     state.enqueue(task);
                 }
                 state.dispatch()
@@ -1552,6 +1545,31 @@ mod tests {
 
     impl Wake for ReentrantTestWaker {
         fn wake(self: Arc<Self>) {}
+    }
+
+    #[test]
+    fn wake_before_pending_poll_releases_its_slot() {
+        // A spare slot lets dispatch run immediately on a concurrent wake.
+        let scheduler = Scheduler::builder().max_concurrent_polls(2).build();
+        let task = scheduler.inner.new_task(CLASS_A);
+        let wakes = Arc::new(AtomicU64::new(0));
+        task.register_executor_waker(&Waker::from(Arc::new(CountingTestWaker(wakes.clone()))));
+        task.notify();
+        assert!(task.begin_poll());
+
+        // Pause finish_pending after publishing IDLE, before accounting the poll.
+        assert_eq!(task.state.swap(IDLE, Ordering::AcqRel), POLLING);
+        task.notify();
+        task.notify();
+        assert_eq!(scheduler.stats().active_polls, 1);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        scheduler.inner.finish_poll(&task, false, None);
+
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        assert!(task.begin_poll());
+        task.finish_ready(None);
+        assert_eq!(scheduler.stats().active_polls, 0);
+        assert_eq!(scheduler.stats().classes[&CLASS_A].queued, 0);
     }
 
     #[test]
